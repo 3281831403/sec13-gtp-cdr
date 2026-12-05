@@ -53,21 +53,26 @@ def _digits(value, low, high):
 
 
 def _apn(value):
-    text = _text(value, MAX_APN)
-    labels = text.split(".")
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError(ERROR)
+    labels = value.split(".")
     if not 1 <= len(labels) <= MAX_LABELS:
         raise ValueError(ERROR)
     for label in labels:
         if not 1 <= len(label) <= MAX_LABEL:
             raise ValueError(ERROR)
+        if label[0] == "-" or label[-1] == "-":
+            raise ValueError(ERROR)
         if any(char not in APN_CHARS for char in label):
             raise ValueError(ERROR)
-    return text
+    return value
 
 
 def canonical_record(record):
     """Serialize a submitted record into comparable canonical bytes."""
-    return json.dumps(record, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        record, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(record):
@@ -105,7 +110,9 @@ def parse_header(raw):
     kind = _text(header["record_type"], 16)
     if kind not in RECORD_TYPES:
         raise ValueError(ERROR)
-    version = _count(header["version"], 0, 3)
+    version = _count(header["version"], 1, 2)
+    if version not in VERSIONS:
+        raise ValueError(ERROR)
     volume = raw["volume"]
     if not isinstance(volume, dict) or set(volume) != {"uplink", "downlink", "duration"}:
         raise ValueError(ERROR)
@@ -139,10 +146,8 @@ def check_fields(state):
     raw = state["source"]["record"]
     if not isinstance(raw, dict) or set(raw) != {"imsi", "msisdn", "apn", "rat", "cause"}:
         raise ValueError(ERROR)
-    imsi = _text(raw["imsi"], IMSI_LEN)
-    if not imsi.isdigit():
-        raise ValueError(ERROR)
-    msisdn = _text(raw["msisdn"], MAX_MSISDN)
+    imsi = _digits(raw["imsi"], IMSI_LEN, IMSI_LEN)
+    msisdn = _digits(raw["msisdn"], MIN_MSISDN, MAX_MSISDN)
     rat = _text(raw["rat"], 16)
     if rat not in RATS:
         raise ValueError(ERROR)
@@ -150,6 +155,8 @@ def check_fields(state):
     if cause not in CAUSES:
         raise ValueError(ERROR)
     volume = state["volume"]
+    if volume["uplink"] == 0 and volume["downlink"] == 0 and volume["duration"] == 0:
+        raise ValueError(ERROR)
     out = dict(state)
     out["record"] = {
         "imsi": imsi,
@@ -177,6 +184,8 @@ def check_closing(state):
     partial = raw["partial"]
     if not isinstance(partial, bool):
         raise ValueError(ERROR)
+    if partial and reason not in PARTIAL_REASONS:
+        raise ValueError(ERROR)
     if not partial and reason not in FINAL_REASONS:
         raise ValueError(ERROR)
     if not partial and state["record"]["cause"] != reason:
@@ -196,10 +205,11 @@ def tariff_of(state):
         return state
     volume = state["volume"]
     total = volume["uplink"] + volume["downlink"]
-    units = total // 1024
-    cost = units * TARIFF[state["record"]["rat"]]
-    if state["record"]["cause"] != "normal":
-        cost = 0
+    units = -(-total // 1024)
+    charge = units * TARIFF[state["record"]["rat"]]
+    if charge > MAX_COST:
+        raise ValueError(ERROR)
+    cost = charge if state["record"]["cause"] == "normal" else 0
     out = dict(state)
     out["units"] = units
     out["cost"] = cost
@@ -211,11 +221,12 @@ def tariff_of(state):
 
 
 def _reject(stage, reason):
+    cut = STAGES.index(stage) + 1
     return {
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:cut]),
         "units": 0,
         "cost": 0,
         "total": 0,
